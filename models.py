@@ -94,6 +94,14 @@ class Prediction(Base):
     ligne_sets: Mapped[float | None] = mapped_column(Float, nullable=True)   # 2.5 (3 sets) ou 3.5 (5 sets)
     total_sets: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ok_sets: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Aces
+    aces_att_a: Mapped[float | None] = mapped_column(Float, nullable=True)   # attendus pour A
+    aces_att_b: Mapped[float | None] = mapped_column(Float, nullable=True)   # attendus pour B
+    ligne_aces: Mapped[float | None] = mapped_column(Float, nullable=True)   # total du match
+    p_over_aces: Mapped[float | None] = mapped_column(Float, nullable=True)
+    aces_a: Mapped[int | None] = mapped_column(Integer, nullable=True)       # réels
+    aces_b: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ok_aces: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class Cote(Base):
