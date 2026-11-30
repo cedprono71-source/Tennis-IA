@@ -86,7 +86,8 @@ def _charger(tour, avant):
                     x[2] += pts
 
     data = dict(noms=noms, moy=moy, rythme=rythme, volume=volume, serv=serv, ret=ret)
-    _CACHE.clear()  # évite que la mémoire grossisse de jour en jour
+    for vieux in [c for c in _CACHE if c[1] != avant]:  # garde ATP et WTA du jour
+        del _CACHE[vieux]
     _CACHE[k] = data
     return data
 
@@ -160,3 +161,19 @@ def estimer(tour, a, b, surface, best_of=3, jeux_attendus=None, avant=None):
         "p_over_aces": round(proba_plus(total, ligne), 4),
     }
 
+
+def _lignes(moyenne, r, ecart):
+    base = int(moyenne)
+    return {str(l): round(proba_plus(moyenne, l, r), 4)
+            for l in (base + d + 0.5 for d in range(-ecart, ecart + 1)) if l > 0}
+
+
+def bloc_page(res, nom_a, nom_b):
+    """Met le résultat d'estimer() au format attendu par page.py (r.aces)."""
+    a, b = res["aces_att_a"], res["aces_att_b"]
+    total = round(a + b, 1)
+    return {
+        "total": {"attendus": total, "over": _lignes(total, DISPERSION, 3)},
+        "a": {"nom": nom_a, "attendus": a, "over": _lignes(a, DISPERSION / 2, 2)},
+        "b": {"nom": nom_b, "attendus": b, "over": _lignes(b, DISPERSION / 2, 2)},
+    }
