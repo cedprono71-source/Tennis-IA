@@ -11,6 +11,7 @@ app = FastAPI(title="Pronostics Tennis")
 init_db()
 
 ETAT = {"etat": "inactif", "journal": []}
+CHAMPS_ACES = ("aces_att_a", "aces_att_b", "ligne_aces", "p_over_aces", "aces_a", "aces_b", "ok_aces")
 
 
 # ---------- pages ----------
@@ -66,6 +67,8 @@ def calendrier(tour: str = "atp", date_: str = Query(None, alias="date"), brut: 
             m["fr"] = bool(c) if filtre else None  # jouable chez un bookmaker français
             p = preds.get(f"{tour}|{jour}|{m['a']}|{m['b']}")
             m["p_a"] = p.p_a if p else None
+            for champ in CHAMPS_ACES:
+                m[champ] = getattr(p, champ) if p else None
             try:
                 from predict import auto_format
                 m["surface"] = p.surface if p else auto_format(tour, m["tournoi"])[0]
@@ -101,6 +104,22 @@ def match(tour: str, a: str, b: str, surface: str = "auto", best_of: int = 0,
     from predict import pronostic
     liste = [float(x) for x in lignes.split(",") if x] if lignes else None
     return pronostic(tour, a, b, surface, best_of, ligne, tournoi, liste)
+
+
+@app.get("/aces")
+def route_aces(tour: str, a: str, b: str, tournoi: str | None = None):
+    """Ex : /aces?tour=atp&a=Jannik Sinner&b=Carlos Alcaraz&tournoi=Paris Masters (noms complets)"""
+    from predict import pronostic
+    from aces import estimer
+    try:
+        p = pronostic(tour, a, b, "auto", 0, None, tournoi, None)
+        if "erreur" in p:
+            return p
+        best_of = 5 if "5" in p.get("format", "") else 3
+        res = estimer(tour, a, b, p["surface"], best_of, p["jeux_attendus"])
+        return res or {"erreur": "joueur non reconnu ou statistiques de service insuffisantes"}
+    except Exception as e:  # noqa: BLE001
+        return {"erreur": repr(e)}
 
 
 # ---------- import initial des matchs historiques ----------
