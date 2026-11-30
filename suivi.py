@@ -3,8 +3,9 @@ import threading
 from datetime import datetime, timedelta
 from math import log
 
-from db import SessionLocal
-from models import Prediction
+from db import SessionLocal, init_db
+from models import Match, Player, Prediction
+import aces
 import espn
 import predict
 import cotes
@@ -26,6 +27,15 @@ def _sets_over(sets, ligne):
     return sum(p for k, p in sets.items() if sum(int(x) for x in k.split("-")) > ligne)
 
 
+def _aces(tour, a, b, surface, best_of, jeux):
+    """Une erreur sur les aces ne doit jamais bloquer les autres pronostics."""
+    try:
+        return aces.estimer(tour, a, b, surface, best_of, jeux, aujourdhui()) or {}
+    except Exception as e:  # noqa: BLE001
+        print(f"Aces indisponibles pour {a} - {b} : {e!r}")
+        return {}
+
+
 def calculer(m):
     out = predict.pronostic(m["tour"], m["a"], m["b"], "auto", 0, None, m["tournoi"])
     if "erreur" in out:
@@ -33,17 +43,20 @@ def calculer(m):
     esp = out["jeux_attendus"]
     ligne = int(esp) + 0.5
     bo5 = "5" in out.get("format", "")
+    best_of = 5 if bo5 else 3
     ligne_sets = 3.5 if bo5 else 2.5
-    return {
+    res = {
         "p_sets": round(_sets_over(out["sets"], ligne_sets), 4),
         "ligne_sets": ligne_sets,
         "surface": out["surface"],
-        "best_of": 5 if "5" in out.get("format", "") else 3,
+        "best_of": best_of,
         "p_a": list(out["proba_victoire_elo"].values())[0],
         "jeux_attendus": esp,
         "ligne": ligne,
         "p_over": out["over"].get(str(ligne)),
     }
+    res.update(_aces(m["tour"], m["a"], m["b"], out["surface"], best_of, esp))
+    return res
 
 
 def creer_pronostics(max_nouveaux=25):
@@ -76,6 +89,22 @@ def creer_pronostics(max_nouveaux=25):
                     s.add(Prediction(**base, **c) if c else Prediction(**base, statut="annule"))
                     s.commit()
                     n += 1
+    return n
+
+
+def completer_aces():
+    """Ajoute les aces aux pronostics déjà créés, seulement pour les jours à venir."""
+    n = 0
+    with SessionLocal() as s:
+        lst = s.query(Prediction).filter(Prediction.statut == "attente",
+                                         Prediction.jour > aujourdhui(),
+                                         Prediction.aces_att_a.is_(None)).all()
+        for p in lst:
+            res = _aces(p.tour, p.a, p.b, p.surface, p.best_of or 3, p.jeux_attendus)
+            for champ, valeur in res.items():
+                setattr(p, champ, valeur)
+            n += bool(res)
+        s.commit()
     return n
 
 
@@ -118,19 +147,56 @@ def maj_resultats():
     return fait
 
 
+def maj_aces_reels():
+    """Remplit les aces réels dès que le match apparaît dans la table matches."""
+    n = 0
+    with SessionLocal() as s:
+        lst = s.query(Prediction).filter(
+            Prediction.statut == "fait", Prediction.ok_aces.is_(None),
+            Prediction.p_over_aces.isnot(None),
+            Prediction.jour >= aujourdhui() - timedelta(days=60)).all()
+        for p in lst:
+            ids = []
+            for nom in (p.a, p.b):
+                trouves = s.query(Player.id).filter(Player.tour == p.tour, Player.name.ilike(nom)).all()
+                ids.append(trouves[0][0] if len(trouves) == 1 else None)
+            if None in ids:
+                continue
+            ia, ib = ids
+            gagnant, perdant = (ia, ib) if p.gagnant == 0 else (ib, ia)
+            # La date importée peut être celle du début du tournoi
+            rows = s.query(Match).filter(
+                Match.tour == p.tour, Match.winner_id == gagnant, Match.loser_id == perdant,
+                Match.date >= p.jour - timedelta(days=21),
+                Match.date <= p.jour + timedelta(days=1)).all()
+            if len(rows) != 1 or rows[0].w_ace is None or rows[0].l_ace is None:
+                continue
+            x = rows[0]
+            p.aces_a, p.aces_b = (x.w_ace, x.l_ace) if p.gagnant == 0 else (x.l_ace, x.w_ace)
+            p.ok_aces = int((p.p_over_aces > 0.5) == (p.aces_a + p.aces_b > p.ligne_aces))
+            n += 1
+        s.commit()
+    return n
+
+
 def cycle():
     """Un tour complet : nouveaux pronostics + résultats. Un seul à la fois."""
     if not _VERROU.acquire(blocking=False):
         return "deja en cours"
     try:
+        init_db()  # garantit que les nouvelles colonnes existent (GitHub Actions compris)
         r = maj_resultats()
         n = creer_pronostics()
+        c = completer_aces()
+        ar = maj_aces_reels()
         ETAT_CYCLE["dernier"] = datetime.now(espn.TZ).strftime("%d/%m %H:%M")
-        ETAT_CYCLE["resume"] = f"{n} nouveaux pronostics, {r} resultats enregistres"
+        ETAT_CYCLE["resume"] = (f"{n} nouveaux pronostics, {r} resultats enregistres, "
+                                f"{c} aces completes, {ar} aces verifies")
     except Exception as e:  # noqa: BLE001
         ETAT_CYCLE["resume"] = f"erreur : {e!r}"
     finally:
         _VERROU.release()
+    print(ETAT_CYCLE["resume"])
     return ETAT_CYCLE["resume"]
 
 
@@ -147,6 +213,7 @@ def calc_stats(rows):
     forts = [p for p in rows if max(p.p_a, 1 - p.p_a) >= 0.65]
     ou = [p for p in rows if p.ok_over is not None]
     st = [p for p in rows if p.ok_sets is not None]
+    ac = [p for p in rows if p.ok_aces is not None]
     par_tour = {}
     for t in ("atp", "wta"):
         L = [p for p in rows if p.tour == t]
@@ -167,6 +234,12 @@ def calc_stats(rows):
             "jeux_reels": r(moy([p.total_jeux for p in ou]), 2),
         },
         "sets": {"n": len(st), "reussite": r(moy([p.ok_sets for p in st]))},
+        "aces": {
+            "n": len(ac),
+            "reussite": r(moy([p.ok_aces for p in ac])),
+            "prevus": r(moy([p.aces_att_a + p.aces_att_b for p in ac]), 2),
+            "reels": r(moy([p.aces_a + p.aces_b for p in ac]), 2),
+        },
         "par_tour": par_tour,
     }
 
@@ -186,5 +259,8 @@ def stats():
             "p_over": None if p.p_over is None else round(p.p_over, 3),
             "ok_vainqueur": p.ok_vainqueur, "ok_over": p.ok_over,
             "total_sets": p.total_sets, "ok_sets": p.ok_sets,
+            "aces_att_a": p.aces_att_a, "aces_att_b": p.aces_att_b,
+            "ligne_aces": p.ligne_aces, "p_over_aces": p.p_over_aces,
+            "aces_a": p.aces_a, "aces_b": p.aces_b, "ok_aces": p.ok_aces,
         } for p in derniers]
         return out
