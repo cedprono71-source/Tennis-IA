@@ -7,6 +7,7 @@ from db import SessionLocal
 from models import Player, Match, EloRating, Tournament
 from elo import expected, W_SURFACE
 from simulator import calibrer, resume
+import aces
 
 SERVE_AVG = {"atp": 0.645, "wta": 0.565}   # points gagnés au service, moyenne du circuit
 K_REGRESSION = 500                          # points "fictifs" ramenant vers la moyenne
@@ -166,4 +167,12 @@ def pronostic(tour, nom_a, nom_b, surface="Hard", best_of=3, ligne=None, tournoi
     if ligne is not None:
         o = out["over"][str(ligne)]
         out["pronostic_ligne"] = {"ligne": ligne, "over": o, "under": round(1 - o, 4)}
+    # Aces : une erreur ici ne doit jamais bloquer le reste du pronostic
+    try:
+        res = aces.estimer(tour, A.name, B.name, surface, best_of, out["jeux_attendus"])
+        if res:
+            out["aces"] = aces.bloc_page(res, A.name, B.name)  # affiché par page.py
+            out["aces_suivi"] = res                            # enregistré par suivi.py
+    except Exception as e:  # noqa: BLE001
+        print(f"Aces indisponibles pour {A.name} - {B.name} : {e!r}")
     return out
