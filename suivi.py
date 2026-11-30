@@ -4,8 +4,7 @@ from datetime import datetime, timedelta
 from math import log
 
 from db import SessionLocal, init_db
-from models import Match, Player, Prediction
-import aces
+from models import Match, Prediction
 import espn
 import predict
 import cotes
@@ -27,15 +26,6 @@ def _sets_over(sets, ligne):
     return sum(p for k, p in sets.items() if sum(int(x) for x in k.split("-")) > ligne)
 
 
-def _aces(tour, a, b, surface, best_of, jeux):
-    """Une erreur sur les aces ne doit jamais bloquer les autres pronostics."""
-    try:
-        return aces.estimer(tour, a, b, surface, best_of, jeux, aujourdhui()) or {}
-    except Exception as e:  # noqa: BLE001
-        print(f"Aces indisponibles pour {a} - {b} : {e!r}")
-        return {}
-
-
 def calculer(m):
     out = predict.pronostic(m["tour"], m["a"], m["b"], "auto", 0, None, m["tournoi"])
     if "erreur" in out:
@@ -55,7 +45,7 @@ def calculer(m):
         "ligne": ligne,
         "p_over": out["over"].get(str(ligne)),
     }
-    res.update(_aces(m["tour"], m["a"], m["b"], out["surface"], best_of, esp))
+    res.update(out.get("aces_suivi") or {})  # même calcul que la page
     return res
 
 
@@ -100,7 +90,13 @@ def completer_aces():
                                          Prediction.jour > aujourdhui(),
                                          Prediction.aces_att_a.is_(None)).all()
         for p in lst:
-            res = _aces(p.tour, p.a, p.b, p.surface, p.best_of or 3, p.jeux_attendus)
+            try:
+                out = predict.pronostic(p.tour, p.a, p.b, p.surface or "auto",
+                                        p.best_of or 0, None, p.tournoi)
+            except Exception as e:  # noqa: BLE001
+                print(f"Aces indisponibles pour {p.a} - {p.b} : {e!r}")
+                continue
+            res = out.get("aces_suivi") or {}
             for champ, valeur in res.items():
                 setattr(p, champ, valeur)
             n += bool(res)
@@ -158,8 +154,8 @@ def maj_aces_reels():
         for p in lst:
             ids = []
             for nom in (p.a, p.b):
-                trouves = s.query(Player.id).filter(Player.tour == p.tour, Player.name.ilike(nom)).all()
-                ids.append(trouves[0][0] if len(trouves) == 1 else None)
+                joueur = predict.trouver_joueur(s, p.tour, nom)
+                ids.append(joueur.id if joueur else None)
             if None in ids:
                 continue
             ia, ib = ids
